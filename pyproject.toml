@@ -1,0 +1,18 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "projet_fil_rouge"
+version = "0.1.0"
+description = "API de prédiction de la RUL des turbofans"
+authors = [
+    {name = "Raphaël"}
+]
+requires-python = ">=3.10"
+# Tu peux laisser les dépendances vides ici si tu utilises déjà un requirements.txt
+dependencies = []
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["src*"]
