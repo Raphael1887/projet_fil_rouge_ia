@@ -24,10 +24,10 @@ data:
 	$(PYTHON) -m src.data.features
 
 train:
-	$(PYTHON) -m src.training.train --model xgboost
+	export MLFLOW_TRACKING_URI=http://localhost:5000; export MLFLOW_S3_ENDPOINT_URL=http://localhost:9000; export AWS_ACCESS_KEY_ID=minioadmin; export AWS_SECRET_ACCESS_KEY=minioadmin; $(PYTHON) -m src.training.train --model xgboost
 
 benchmark:
-	$(PYTHON) -m src.training.benchmark
+	export MLFLOW_TRACKING_URI=http://localhost:5000; export MLFLOW_S3_ENDPOINT_URL=http://localhost:9000; export AWS_ACCESS_KEY_ID=minioadmin; export AWS_SECRET_ACCESS_KEY=minioadmin; $(PYTHON) -m src.training.benchmark
 
 serve:
 	cd src/serving && uvicorn app:app --host 0.0.0.0 --port 8000 --reload

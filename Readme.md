@@ -1,4 +1,4 @@
 commande a lancé 
 make docker-up
-python -m src.training.benchmark
+make benchmark
 regarder si les 5 ont bien fonctionner

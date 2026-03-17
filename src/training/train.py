@@ -1,166 +1,289 @@
-"""Pipeline entrainement MLflow complet et optimisé."""
 import argparse
 import time
+from pathlib import Path
+
 import mlflow
+import mlflow.lightgbm
 import mlflow.sklearn
 import mlflow.tensorflow
+import mlflow.xgboost
 import numpy as np
 import pandas as pd
-from src.config import MLFLOW_TRACKING_URI, EXPERIMENT_NAME, SEQUENCE_LENGTH
+from mlflow.exceptions import MlflowException
+from mlflow.models import Model
+from sklearn.model_selection import train_test_split
+
+from src.config import RANDOM_SEED
 from src.models.factory import get_model, list_models
-from src.models.baseline import load_featured_data, prepare_tabular_data, compute_metrics
 from src.models.deep_learning import get_dl_callbacks
-from src.data.features import create_sequences_by_unit
+from src.models.utils import compute_metrics
 
-DL_MODELS = {"lstm", "cnn1d"}
 
-# Protection RAM : On limite le nombre de moteurs pour le Deep Learning
-# Si ton PC plante encore ("Killed"), baisse ce chiffre à 15 ou 10.
-MAX_UNITS_DL = 30 
+FEATURES_PATH = Path("data/features/train_FD001_featured.parquet")
+EXPERIMENT_NAME = "NASA_FD001_RUL"
+MLFLOW_TRACKING_URI = "http://localhost:5000"
+MODEL_NAME = "rul_fd001_model"
 
-def train_tabular(model_name, **kw):
-    """Entrainement des modèles classiques (Random Forest, XGBoost, etc.)."""
-    # Configuration MLflow
-    if MLFLOW_TRACKING_URI:
-        mlflow.set_tracking_uri(MLFLOW_TRACKING_URI)
-    
-    mlflow.set_experiment(EXPERIMENT_NAME)
-    
-    with mlflow.start_run(run_name=f"train_{model_name}"):
-        print(f"--- [Tabular] Entrainement de {model_name} ---")
-        
-        # 1. Chargement
-        print("Chargement des donnees...")
-        df = load_featured_data()
-        
-        # 2. Préparation
-        X_train, X_val, y_train, y_val = prepare_tabular_data(df)
-        
-        # 3. Entrainement
-        print(f"Fit du modele {model_name}...")
-        model = get_model(model_name, **kw)
-        
-        start_time = time.time()
-        model.fit(X_train, y_train)
-        training_time = time.time() - start_time
-        
-        # 4. Evaluation
-        print("Evaluation...")
-        start_pred = time.time()
-        y_pred = model.predict(X_val)
-        prediction_time = time.time() - start_pred
-        
-        metrics = compute_metrics(y_val, y_pred)
-        metrics["training_time"] = training_time
-        metrics["prediction_latency"] = prediction_time / len(X_val)
-        
-        print(f"Metrics: {metrics}")
-        
-        # 5. Logging MLflow
-        mlflow.log_params(model.get_params())
-        mlflow.log_metrics(metrics)
-        
-        # On loggue le modèle avec une signature (optionnel mais recommandé)
-        signature = mlflow.models.infer_signature(X_train.head(), model.predict(X_train.head()))
-        mlflow.sklearn.log_model(
-            model, 
+
+def _measure_latency_ms(model, x_sample: np.ndarray, n_runs: int = 200) -> float:
+    """Simple average inference latency on a sample."""
+    _ = model.predict(x_sample)
+
+    start = time.perf_counter()
+    for _ in range(n_runs):
+        _ = model.predict(x_sample)
+    end = time.perf_counter()
+
+    return ((end - start) / n_runs) * 1000.0
+
+
+def _build_sequences(df: pd.DataFrame, seq_len: int = 50) -> tuple[np.ndarray, np.ndarray]:
+    """Build sliding windows by engine (unit_id) for DL models."""
+    feature_cols = [c for c in df.columns if c not in ["RUL", "unit_id", "cycle"]]
+    x_seq = []
+    y_seq = []
+
+    for _, group in df.sort_values(["unit_id", "cycle"]).groupby("unit_id"):
+        xg = group[feature_cols].to_numpy()
+        yg = group["RUL"].to_numpy(dtype=float)
+
+        if len(group) < seq_len:
+            continue
+
+        for i in range(len(group) - seq_len + 1):
+            j = i + seq_len
+            x_seq.append(xg[i:j])
+            y_seq.append(float(yg[j - 1]))
+
+    if not x_seq:
+        raise ValueError(f"Aucune sequence construite pour seq_len={seq_len}.")
+
+    return np.asarray(x_seq), np.asarray(y_seq)
+
+
+def _log_model_with_legacy_fallback(model_name: str, model) -> None:
+    """Fallback when MLflow client uses logged-model endpoints unsupported by server."""
+    try:
+        if model_name == "xgboost":
+            mlflow.xgboost.log_model(
+                model,
+                artifact_path="model",
+                registered_model_name=MODEL_NAME,
+            )
+        elif model_name == "lightgbm":
+            mlflow.lightgbm.log_model(
+                model,
+                artifact_path="model",
+                registered_model_name=MODEL_NAME,
+            )
+        elif model_name in ["lstm", "cnn1d"]:
+            mlflow.tensorflow.log_model(
+                model,
+                artifact_path="model",
+                registered_model_name=MODEL_NAME,
+            )
+        else:
+            mlflow.sklearn.log_model(
+                model,
+                artifact_path="model",
+                registered_model_name=MODEL_NAME,
+            )
+        return
+    except MlflowException as exc:
+        msg = str(exc)
+        if "logged-models" not in msg or "404" not in msg:
+            raise
+
+    print(
+        "WARNING: MLflow client/server mismatch detected on /logged-models. "
+        "Using legacy logging fallback."
+    )
+    if model_name == "xgboost":
+        Model._log_v2(
             artifact_path="model",
-            signature=signature,
-            input_example=X_train.head()
+            flavor=mlflow.xgboost,
+            registered_model_name=MODEL_NAME,
+            xgb_model=model,
         )
-        
-        print(f"✅ Modele {model_name} sauvegarde dans MLflow.")
-        return metrics
-
-def train_deep_learning(model_name, **kw):
-    """Entrainement des modèles Deep Learning (LSTM, CNN) avec protection RAM."""
-    if MLFLOW_TRACKING_URI:
-        mlflow.set_tracking_uri(MLFLOW_TRACKING_URI)
-        
-    mlflow.set_experiment(EXPERIMENT_NAME)
-    
-    # Activation de l'autologging Tensorflow/Keras
-    mlflow.tensorflow.autolog()
-    
-    with mlflow.start_run(run_name=f"train_{model_name}"):
-        print(f"--- [Deep Learning] Entrainement de {model_name} ---")
-        
-        # 1. Chargement
-        print("Chargement des donnees...")
-        df = load_featured_data()
-        
-        # 2. Sécurisation RAM : Réduction du dataset
-        units = df['unit_id'].unique()
-        if len(units) > MAX_UNITS_DL:
-            print(f"⚠️  ATTENTION : Limitation à {MAX_UNITS_DL} unités (sur {len(units)}) pour éviter le crash RAM.")
-            selected_units = units[:MAX_UNITS_DL]
-            df = df[df['unit_id'].isin(selected_units)].copy()
-        
-        # Identification des features (tout sauf meta-donnees)
-        feature_cols = [c for c in df.columns if c not in ['unit_id', 'cycle', 'rul']]
-        n_features = len(feature_cols)
-        
-        # 3. Split Train/Val par 'unit_id' (sur le dataset réduit)
-        current_units = df['unit_id'].unique()
-        np.random.seed(42)
-        # On prend 80% des unités restantes pour l'entrainement
-        train_units = np.random.choice(current_units, size=int(0.8 * len(current_units)), replace=False)
-        
-        train_df = df[df['unit_id'].isin(train_units)]
-        val_df = df[~df['unit_id'].isin(train_units)]
-        
-        print("Creation des sequences (cela peut prendre un moment)...")
-        X_train, y_train = create_sequences_by_unit(train_df, feature_cols, SEQUENCE_LENGTH)
-        X_val, y_val = create_sequences_by_unit(val_df, feature_cols, SEQUENCE_LENGTH)
-        
-        print(f"Train shape: {X_train.shape}, Val shape: {X_val.shape}")
-        
-        # 4. Construction et Entrainement
-        print(f"Construction du modele {model_name}...")
-        model = get_model(model_name, n_features=n_features, seq_len=SEQUENCE_LENGTH, **kw)
-        
-        print("Lancement du fit...")
-        start_time = time.time()
-        
-        history = model.fit(
-            X_train, y_train,
-            validation_data=(X_val, y_val),
-            epochs=20,  # Réduit à 20 pour le benchmark rapide (suffisant pour tester)
-            batch_size=32,
-            callbacks=get_dl_callbacks(),
-            verbose=1
+    elif model_name == "lightgbm":
+        Model._log_v2(
+            artifact_path="model",
+            flavor=mlflow.lightgbm,
+            registered_model_name=MODEL_NAME,
+            lgb_model=model,
         )
-        training_time = time.time() - start_time
-        
-        # 5. Evaluation Manuelle (pour avoir les mêmes métriques dans le CSV)
-        print("Evaluation finale...")
-        start_pred = time.time()
-        y_pred = model.predict(X_val).flatten()
-        prediction_time = time.time() - start_pred
-        
-        metrics = compute_metrics(y_val, y_pred)
-        metrics["training_time"] = training_time
-        metrics["prediction_latency"] = prediction_time / len(X_val)
-        
-        # On loggue manuellement ces métriques calculées pour être sûr de les avoir
-        mlflow.log_metrics(metrics)
-        
-        print(f"Metrics: {metrics}")
-        print(f"✅ Modele {model_name} sauvegarde dans MLflow (via autolog).")
-        return metrics
-
-def train(model_name, **kw):
-    """Fonction principale dispatch."""
-    if model_name in DL_MODELS:
-        return train_deep_learning(model_name, **kw)
+    elif model_name in ["lstm", "cnn1d"]:
+        Model._log_v2(
+            artifact_path="model",
+            flavor=mlflow.tensorflow,
+            registered_model_name=MODEL_NAME,
+            model=model,
+        )
     else:
-        return train_tabular(model_name, **kw)
+        Model._log_v2(
+            artifact_path="model",
+            flavor=mlflow.sklearn,
+            registered_model_name=MODEL_NAME,
+            sk_model=model,
+        )
 
-def main():
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--model", default="xgboost", choices=list_models())
-    args = parser.parse_args()
-    train(args.model)
+
+def train_model(model_name: str) -> dict:
+    mlflow.set_tracking_uri(MLFLOW_TRACKING_URI)
+    mlflow.set_experiment(EXPERIMENT_NAME)
+
+    if not FEATURES_PATH.exists():
+        raise FileNotFoundError(
+            f"Features introuvables: {FEATURES_PATH}. "
+            "As-tu lance l'etape 1.3 (feature engineering) ?"
+        )
+
+    df = pd.read_parquet(FEATURES_PATH)
+
+    x_tab = df.drop(columns=["RUL", "unit_id", "cycle"])
+    y_tab = df["RUL"].astype(float)
+
+    x_train, x_val, y_train, y_val = train_test_split(
+        x_tab,
+        y_tab,
+        test_size=0.2,
+        random_state=RANDOM_SEED,
+    )
+
+    with mlflow.start_run(run_name=model_name):
+        mlflow.log_param("model_name", model_name)
+        mlflow.log_param("n_rows", len(df))
+        mlflow.log_param("n_features", x_tab.shape[1])
+        mlflow.log_param("test_size", 0.2)
+        mlflow.log_param("random_seed", RANDOM_SEED)
+
+        start_time = time.time()
+
+        if model_name in ["lstm", "cnn1d"]:
+            x_seq, y_seq = _build_sequences(df, seq_len=50)
+            x_train_dl, x_val_dl, y_train_dl, y_val_dl = train_test_split(
+                x_seq,
+                y_seq,
+                test_size=0.2,
+                random_state=RANDOM_SEED,
+            )
+
+            mlflow.log_param("sequence_length", x_seq.shape[1])
+            mlflow.log_param("n_sequences", x_seq.shape[0])
+
+            model = get_model(model_name, n_features=x_seq.shape[2], seq_len=x_seq.shape[1])
+
+            history = model.fit(
+                x_train_dl,
+                y_train_dl,
+                validation_data=(x_val_dl, y_val_dl),
+                epochs=50,
+                batch_size=32,
+                verbose=1,
+                callbacks=get_dl_callbacks(patience=5, max_minutes=15),
+            )
+
+            y_pred = model.predict(x_val_dl).reshape(-1)
+            y_true_eval = y_val_dl
+
+            if hasattr(history, "history"):
+                if "loss" in history.history:
+                    mlflow.log_metric("train_loss_last", float(history.history["loss"][-1]))
+                if "val_loss" in history.history:
+                    mlflow.log_metric("val_loss_last", float(history.history["val_loss"][-1]))
+
+            _log_model_with_legacy_fallback(model_name, model)
+            latency_ms = _measure_latency_ms(model, x_val_dl[:1], n_runs=50)
+
+        else:
+            model = get_model(model_name)
+
+            if model_name == "xgboost":
+                model.fit(
+                    x_train,
+                    y_train,
+                    eval_set=[(x_val, y_val)],
+                    verbose=False,
+                )
+                best_iter = getattr(model, "best_iteration", None)
+                if best_iter is not None:
+                    mlflow.log_param("best_iteration", int(best_iter))
+            elif model_name == "lightgbm":
+                model.fit(
+                    x_train,
+                    y_train,
+                    eval_set=[(x_val, y_val)],
+                    eval_metric="rmse",
+                )
+            else:
+                model.fit(x_train, y_train)
+
+            y_pred = model.predict(x_val)
+            y_true_eval = y_val.values
+
+            _log_model_with_legacy_fallback(model_name, model)
+            latency_ms = _measure_latency_ms(model, x_val.iloc[:1].to_numpy(), n_runs=500)
+
+        train_time = time.time() - start_time
+
+        metrics = compute_metrics(y_true_eval, np.asarray(y_pred))
+
+        for k, v in metrics.items():
+            mlflow.log_metric(k, float(v))
+
+        mlflow.log_metric("train_time_s", float(train_time))
+        mlflow.log_metric("inference_latency_ms", float(latency_ms))
+
+        print(f"Resultats {model_name}: {metrics}")
+        print(f"train_time_s={train_time:.2f} | latency_ms={latency_ms:.3f}")
+
+        out = dict(metrics)
+        out["train_time_s"] = float(train_time)
+        out["inference_latency_ms"] = float(latency_ms)
+        return out
+
+
+def _expand_requested_models(raw_models: list[str]) -> list[str]:
+    requested = []
+    for item in raw_models:
+        requested.extend([part.strip() for part in item.split(",") if part.strip()])
+    if len(requested) == 1 and requested[0].lower() == "all":
+        return list_models()
+    return requested
+
 
 if __name__ == "__main__":
-    main()
+    parser = argparse.ArgumentParser()
+    parser.add_argument(
+        "--model",
+        type=str,
+        nargs="+",
+        required=True,
+        help="Un ou plusieurs modeles (ex: xgboost lightgbm) ou 'all'.",
+    )
+    args = parser.parse_args()
+
+    models_to_run = _expand_requested_models(args.model)
+    available = set(list_models())
+    invalid = [name for name in models_to_run if name not in available]
+    if invalid:
+        raise ValueError(
+            f"Modele(s) inconnu(s): {', '.join(invalid)}. "
+            f"Disponibles: {', '.join(sorted(available))}"
+        )
+
+    summary = {}
+    for model_name in models_to_run:
+        print(f"\n===== Training: {model_name} =====")
+        summary[model_name] = train_model(model_name)
+
+    if len(summary) > 1:
+        print("\n===== Summary =====")
+        for model_name, metrics in summary.items():
+            print(
+                f"{model_name}: "
+                f"rmse={metrics.get('rmse'):.4f}, "
+                f"mae={metrics.get('mae'):.4f}, "
+                f"r2={metrics.get('r2'):.4f}, "
+                f"smape={metrics.get('smape'):.4f}"
+            )

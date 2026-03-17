@@ -9,9 +9,9 @@ venv/
 pip-wheel-metadata/
 
 # Environment
-.env
-.env.*
-!.env.example
+#.env
+#.env.*
+#!.env.example
 
 # ML
 mlruns/
